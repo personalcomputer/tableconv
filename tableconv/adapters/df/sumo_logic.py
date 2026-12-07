@@ -143,6 +143,54 @@ def query_sumo(
     return search_job["id"]
 
 
+def split_time_range(
+    search_from: datetime.datetime, search_to: datetime.datetime, window: datetime.timedelta
+) -> list[tuple[datetime.datetime, datetime.datetime]]:
+    if window <= datetime.timedelta(0):
+        raise InvalidParamsError("?window must be a positive duration")
+    ranges = []
+    start = search_from
+    while start < search_to:
+        end = min(start + window, search_to)
+        ranges.append((start, end))
+        start = end
+    return ranges
+
+
+def resolve_time_range(
+    search_from: datetime.datetime | datetime.timedelta,
+    search_to: datetime.datetime | datetime.timedelta | None,
+) -> tuple[datetime.datetime, datetime.datetime]:
+    now = datetime.datetime.now(tz=datetime.UTC)
+    if isinstance(search_from, datetime.timedelta):
+        search_from = now - search_from
+    if isinstance(search_to, datetime.timedelta):
+        search_to = now - search_to
+    if search_to is None:
+        search_to = now
+    return search_from, search_to
+
+
+def query_sumo_windowed(
+    sumo: SumoLogicClient,
+    search_query: str,
+    search_from: datetime.datetime | datetime.timedelta,
+    search_to: datetime.datetime | datetime.timedelta | None,
+    window: datetime.timedelta,
+    by_receipt_time: bool = False,
+) -> pd.DataFrame:
+    ranges = split_time_range(*resolve_time_range(search_from, search_to), window)
+    dfs = []
+    for i, (start, end) in enumerate(ranges):
+        logger.info(f"Querying window {i + 1}/{len(ranges)}: {start.isoformat()} to {end.isoformat()}")
+        search_job_id = query_sumo(sumo, search_query, search_from=start, search_to=end, by_receipt_time=by_receipt_time)
+        dfs.append(get_sumo_data(sumo, search_job_id))
+    dfs = [df for df in dfs if not df.empty]
+    if not dfs:
+        return pd.DataFrame()
+    return pd.concat(dfs, ignore_index=True, sort=False)
+
+
 @register_adapter(["sumologic"], read_only=True)
 class SumoLogicAdapter(Adapter):
     @staticmethod
@@ -179,6 +227,10 @@ class SumoLogicAdapter(Adapter):
         #   a relative time in seconds or HH:MM:SS format. Default: Unlimited
         # ?receipt_time
         #   Use receipt time. Default: False
+        # ?window
+        #   Optional. Split the time range into consecutive windows of this size (seconds or HH:MM:SS, e.g. 86400 or
+        #   24:00:00), run one Sumo query per window, and union the results (columns are merged). Use for ranges
+        #   longer than Sumo accepts in a single query. Default: no splitting.
 
         if "from" not in params:
             raise InvalidParamsError(
@@ -196,6 +248,14 @@ class SumoLogicAdapter(Adapter):
 
         SUMO_CREDS = yaml.safe_load(open(CREDENTIALS_FILE_PATH))
         sumo = SumoLogicClient(SUMO_CREDS["access_id"], SUMO_CREDS["access_key"])
+
+        if "window" in params:
+            window = parse_input_time(params["window"])
+            if not isinstance(window, datetime.timedelta):
+                raise InvalidParamsError("?window must be a duration in seconds or HH:MM:SS format, e.g. 86400")
+            return query_sumo_windowed(
+                sumo, query, search_from=from_time, search_to=to_time, window=window, by_receipt_time=receipt_time
+            )
 
         search_job_id = query_sumo(sumo, query, search_from=from_time, search_to=to_time, by_receipt_time=receipt_time)
         df = get_sumo_data(sumo, search_job_id)
