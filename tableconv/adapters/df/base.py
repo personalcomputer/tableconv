@@ -9,6 +9,10 @@ class NoConfigurationOptionsAvailable(Exception):
     pass
 
 
+class InvalidConfigurationError(ValueError):
+    pass
+
+
 class Adapter:
     @classmethod
     def get_configuration_options_description(cls):

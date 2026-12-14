@@ -1,5 +1,6 @@
 import copy
 import datetime
+import json
 import logging
 import math
 import os
@@ -8,7 +9,7 @@ import sys
 import numpy as np
 import pandas as pd
 
-from tableconv.adapters.df.base import Adapter, register_adapter
+from tableconv.adapters.df.base import Adapter, InvalidConfigurationError, register_adapter
 from tableconv.config_utils import get_config, get_config_filepath, set_config
 from tableconv.exceptions import (
     AppendSchemeConflictError,
@@ -57,6 +58,35 @@ def get_sheet_properties(spreadsheet_data, sheet_name):
     raise KeyError(f"Sheet {sheet_name} not found")
 
 
+DESKTOP_CLIENT_HINT = (
+    "Create one at https://console.cloud.google.com/apis/credentials : Create Credentials > OAuth client ID > "
+    'Application type "Desktop app", then use "Download JSON".'
+)
+
+
+def validate_oauth_client_secrets_file(path: str) -> str:
+    if not os.path.isfile(path):
+        raise InvalidConfigurationError(f"Secrets file not found: {path!r}")
+    with open(path) as in_file:
+        contents = in_file.read()
+    try:
+        data = json.loads(contents)
+    except json.JSONDecodeError:
+        raise InvalidConfigurationError(
+            f'{path!r} is not JSON. Expected the downloaded OAuth client JSON file (with an "installed" key), '
+            f"not the bare client secret string. {DESKTOP_CLIENT_HINT}"
+        ) from None
+    if not isinstance(data, dict) or "installed" not in data:
+        if isinstance(data, dict) and "web" in data:
+            problem = 'is for a "Web application" OAuth client, which fails with redirect_uri_mismatch'
+        else:
+            problem = 'is not an OAuth client secrets file (no "installed" key)'
+        raise InvalidConfigurationError(
+            f"{path!r} {problem}. tableconv needs a Desktop app client. {DESKTOP_CLIENT_HINT}"
+        )
+    return contents
+
+
 @register_adapter(["gsheets"])
 class GoogleSheetsAdapter(Adapter):
     @staticmethod
@@ -73,8 +103,7 @@ class GoogleSheetsAdapter(Adapter):
     @staticmethod
     def set_configuration_options(args):
         assert set(args.keys()) == set(GoogleSheetsAdapter.get_configuration_options_description().keys())
-        with open(args["secrets_file"]) as in_file:
-            set_config("gsheets_client_secrets", in_file.read())
+        set_config("gsheets_client_secrets", validate_oauth_client_secrets_file(args["secrets_file"]))
         logger.info("Wrote configuration to tableconv config directory")
         GoogleSheetsAdapter._get_oauth_credentials()  # Trigger OAuth flow prompt
 

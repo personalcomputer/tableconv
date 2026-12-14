@@ -12,7 +12,7 @@ from pandas import __version__ as PD_VERSION_STR
 
 from tableconv.__version__ import __version__
 from tableconv.adapters.df import adapters, read_adapters, write_adapters
-from tableconv.adapters.df.base import NoConfigurationOptionsAvailable
+from tableconv.adapters.df.base import InvalidConfigurationError, NoConfigurationOptionsAvailable
 from tableconv.core import (
     dump_multitable_to_url,
     load_multitable_from_url,
@@ -119,7 +119,7 @@ def abort_with_usage_error(error: str | Exception, usage=None):
 def run_configuration_mode(argv):
     # Special parser mode for this hidden feature. Each adapter can specify its own "configure" args, so we cannot
     # use the main argparse parser.
-    CONFIGURE_USAGE = "usage: %(prog)s configure ADAPTER [options]"
+    CONFIGURE_USAGE = "%(prog)s configure ADAPTER [options]"
     try:
         if len(argv) < 2 or argv[1].startswith("--"):
             raise argparse.ArgumentError(None, "Must specify adapter")
@@ -131,7 +131,10 @@ def run_configuration_mode(argv):
         adapter_config_parser.add_argument("configure")
         adapter_config_parser.add_argument("ADAPTER")
         for arg, description in required_args.items():
-            adapter_config_parser.add_argument(f"--{arg.replace('_', '-')}", help=description, required=True)
+            flags = [f"--{arg.replace('_', '-')}"]
+            if "_" in arg:
+                flags.append(f"--{arg}")  # Also accept the underscore spelling
+            adapter_config_parser.add_argument(*flags, dest=arg, help=description, required=True)
         args = vars(adapter_config_parser.parse_args(argv))
         args = {name: value for name, value in args.items() if value is not None and name in required_args}
         adapter.set_configuration_options(args)
@@ -139,6 +142,8 @@ def run_configuration_mode(argv):
         abort_with_usage_error(f"{exc.args[0]} has no configuration options", CONFIGURE_USAGE)
     except argparse.ArgumentError as exc:
         abort_with_usage_error(exc, CONFIGURE_USAGE)
+    except InvalidConfigurationError as exc:
+        abort_with_usage_error(str(exc))
 
 
 def parse_schema_coercion_arg(args):
