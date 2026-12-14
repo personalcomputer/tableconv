@@ -36,8 +36,9 @@ def test_query_sumo_windowed_unions_columns():
         return len(calls)
 
     frames = {1: pd.DataFrame([{"a": 1}]), 2: pd.DataFrame(), 3: pd.DataFrame([{"a": 3, "b": "x"}])}
-    with mock.patch.object(sumo_logic, "query_sumo", side_effect=fake_query), mock.patch.object(
-        sumo_logic, "get_sumo_data", side_effect=lambda sumo, job_id: frames[job_id]
+    with (
+        mock.patch.object(sumo_logic, "query_sumo", side_effect=fake_query),
+        mock.patch.object(sumo_logic, "get_sumo_data", side_effect=lambda sumo, job_id: frames[job_id]),
     ):
         df = sumo_logic.query_sumo_windowed(None, "q", dt(1), dt(4), datetime.timedelta(days=1))
     assert calls == [(dt(1), dt(2)), (dt(2), dt(3)), (dt(3), dt(4))]
@@ -49,10 +50,11 @@ def test_query_sumo_windowed_unions_columns():
 def test_load_with_window_param(tmp_path):
     creds = tmp_path / "creds.yaml"
     creds.write_text("access_id: x\naccess_key: y\n")
-    with mock.patch.object(sumo_logic, "CREDENTIALS_FILE_PATH", str(creds)), mock.patch.object(
-        sumo_logic, "SumoLogicClient"
-    ), mock.patch.object(sumo_logic, "query_sumo", return_value="job"), mock.patch.object(
-        sumo_logic, "get_sumo_data", return_value=pd.DataFrame([{"a": 1}])
+    with (
+        mock.patch.object(sumo_logic, "CREDENTIALS_FILE_PATH", str(creds)),
+        mock.patch.object(sumo_logic, "SumoLogicClient"),
+        mock.patch.object(sumo_logic, "query_sumo", return_value="job"),
+        mock.patch.object(sumo_logic, "get_sumo_data", return_value=pd.DataFrame([{"a": 1}])),
     ):
         df = sumo_logic.SumoLogicAdapter.load(
             "sumologic://?from=2026-11-01T00:00:00Z&to=2026-11-15T00:00:00Z&window=86400", "q"
@@ -64,10 +66,11 @@ def test_load_with_window_param(tmp_path):
 def test_load_without_window_is_single_query(tmp_path):
     creds = tmp_path / "creds.yaml"
     creds.write_text("access_id: x\naccess_key: y\n")
-    with mock.patch.object(sumo_logic, "CREDENTIALS_FILE_PATH", str(creds)), mock.patch.object(
-        sumo_logic, "SumoLogicClient"
-    ), mock.patch.object(sumo_logic, "query_sumo", return_value="job"), mock.patch.object(
-        sumo_logic, "get_sumo_data", return_value=pd.DataFrame([{"a": 1}])
+    with (
+        mock.patch.object(sumo_logic, "CREDENTIALS_FILE_PATH", str(creds)),
+        mock.patch.object(sumo_logic, "SumoLogicClient"),
+        mock.patch.object(sumo_logic, "query_sumo", return_value="job"),
+        mock.patch.object(sumo_logic, "get_sumo_data", return_value=pd.DataFrame([{"a": 1}])),
     ):
         df = sumo_logic.SumoLogicAdapter.load("sumologic://?from=2026-11-01T00:00:00Z&to=2026-11-15T00:00:00Z", "q")
         assert len(df) == 1
@@ -77,10 +80,9 @@ def test_load_without_window_is_single_query(tmp_path):
 def test_load_rejects_datetime_window(tmp_path):
     creds = tmp_path / "creds.yaml"
     creds.write_text("access_id: x\naccess_key: y\n")
-    with mock.patch.object(sumo_logic, "CREDENTIALS_FILE_PATH", str(creds)), mock.patch.object(
-        sumo_logic, "SumoLogicClient"
+    with (
+        mock.patch.object(sumo_logic, "CREDENTIALS_FILE_PATH", str(creds)),
+        mock.patch.object(sumo_logic, "SumoLogicClient"),
     ):
         with pytest.raises(InvalidParamsError):
-            sumo_logic.SumoLogicAdapter.load(
-                "sumologic://?from=2026-11-01T00:00:00Z&window=2026-11-02T00:00:00Z", "q"
-            )
+            sumo_logic.SumoLogicAdapter.load("sumologic://?from=2026-11-01T00:00:00Z&window=2026-11-02T00:00:00Z", "q")

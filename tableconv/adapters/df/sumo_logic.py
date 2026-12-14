@@ -183,7 +183,9 @@ def query_sumo_windowed(
     dfs = []
     for i, (start, end) in enumerate(ranges):
         logger.info(f"Querying window {i + 1}/{len(ranges)}: {start.isoformat()} to {end.isoformat()}")
-        search_job_id = query_sumo(sumo, search_query, search_from=start, search_to=end, by_receipt_time=by_receipt_time)
+        search_job_id = query_sumo(
+            sumo, search_query, search_from=start, search_to=end, by_receipt_time=by_receipt_time
+        )
         dfs.append(get_sumo_data(sumo, search_job_id))
     dfs = [df for df in dfs if not df.empty]
     if not dfs:

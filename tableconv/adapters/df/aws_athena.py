@@ -21,26 +21,22 @@ logger = logging.getLogger(__name__)
 
 
 FORMAT_SQL_MAPPING = {
-    "parquet": textwrap.dedent(
-        """
+    "parquet": textwrap.dedent("""
         ROW FORMAT SERDE
           'org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe'
         STORED AS INPUTFORMAT
           'org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat'
         OUTPUTFORMAT
           'org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat'
-        """
-    ),
-    "csv": textwrap.dedent(
-        """
+        """),
+    "csv": textwrap.dedent("""
         ROW FORMAT DELIMITED
           FIELDS TERMINATED BY ','
         STORED AS INPUTFORMAT
           'org.apache.hadoop.mapred.TextInputFormat'
         OUTPUTFORMAT
           'org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat'
-        """
-    ),
+        """),
 }
 
 

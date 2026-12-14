@@ -59,8 +59,7 @@ def test_markdown_file_inferred_scheme(invoke_cli):
 
 
 def test_markdown_table_index_and_escaped_pipes(invoke_cli):
-    markdown = textwrap.dedent(
-        r"""
+    markdown = textwrap.dedent(r"""
         | ignored |
         | --- |
         | yes |
@@ -71,8 +70,7 @@ def test_markdown_table_index_and_escaped_pipes(invoke_cli):
         | ---: | --- |
         | 1 | Alpha \| Beta |
         | 2 | `Gamma | Delta` |
-    """
-    ).strip()
+    """).strip()
     stdout = invoke_cli(["markdown:-?table_index=1", "-o", "json:-"], stdin=markdown)
     assert json.loads(stdout) == [
         {"id": 1, "note": "Alpha | Beta"},
