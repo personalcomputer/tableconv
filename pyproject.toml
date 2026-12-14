@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tableconv"
-version = "1.10006.20260623"
+version = "1.10007.20261214"
 description = "CLI data plumbing tool"
 readme = "README.md"
 authors = [
