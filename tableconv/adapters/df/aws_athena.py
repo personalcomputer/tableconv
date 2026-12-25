@@ -8,6 +8,7 @@ import time
 import uuid
 
 from tableconv.adapters.df.base import Adapter, register_adapter
+from tableconv.adapters.df.if_exists import resolve_if_exists
 from tableconv.adapters.df.pandas_io import CSVAdapter, ParquetAdapter
 from tableconv.exceptions import (
     AppendSchemeConflictError,
@@ -15,6 +16,7 @@ from tableconv.exceptions import (
     InvalidQueryError,
     TableAlreadyExistsError,
 )
+from tableconv.json_schema import get_json_schema
 from tableconv.uri import parse_uri
 
 logger = logging.getLogger(__name__)
@@ -109,20 +111,6 @@ class AWSAthenaAdapter(Adapter):
             return df
 
     @staticmethod
-    def _get_json_schema(df):
-        """
-        TODO: Update aws_athena to not be a df-level adapter, and instead use IntermediateExchangeTable, so we don't
-        have to duplicate this logic.
-        """
-        from genson import SchemaBuilder
-
-        builder = SchemaBuilder()
-        builder.add_schema({"type": "object", "properties": {}})
-        for row in df.to_dict(orient="records"):
-            builder.add_object(row)
-        return builder.to_schema()
-
-    @staticmethod
     def resolve_presto_type(json_schema, column_name=None, top_level=False):
         presto_types = set()
         if "type" in json_schema:
@@ -178,7 +166,7 @@ class AWSAthenaAdapter(Adapter):
         schema = f"CREATE EXTERNAL TABLE `{table_name}` (\n"
         field_schema_lines = []
         columns = []
-        for column, json_schema in AWSAthenaAdapter._get_json_schema(df)["properties"].items():
+        for column, json_schema in get_json_schema(df)["properties"].items():
             presto_type = AWSAthenaAdapter.resolve_presto_type(json_schema, column_name=column, top_level=True)
             field_schema_lines.append(f"  `{column}` {presto_type}")
             columns.append(column)
@@ -193,17 +181,7 @@ class AWSAthenaAdapter(Adapter):
         import boto3
 
         uri = parse_uri(uri)
-        if "if_exists" in uri.query:
-            if_exists = uri.query["if_exists"]
-        elif "append" in uri.query and uri.query["append"].lower() != "false":
-            if_exists = "append"
-        elif "overwrite" in uri.query and uri.query["overwrite"].lower() != "false":
-            if_exists = "replace"
-        else:
-            if_exists = "fail"
-
-        if if_exists not in ("replace", "append", "fail"):
-            raise InvalidParamsError("valid values for if_exists are replace, append, or fail (default)")
+        if_exists = resolve_if_exists(uri.query)
 
         aws_region = uri.authority
 
@@ -213,13 +191,8 @@ class AWSAthenaAdapter(Adapter):
         table_name = uri.query["table"]
 
         s3_bucket_path = uri.query["s3_bucket_path"]
-        s3_bucket_path_split = os.path.split(s3_bucket_path)
-        if s3_bucket_path_split[0]:
-            s3_bucket = s3_bucket_path_split[0]
-            s3_bucket_prefix = os.path.join(s3_bucket_path_split[1], table_name)
-        else:
-            s3_bucket = s3_bucket_path_split[1]
-            s3_bucket_prefix = table_name
+        s3_bucket, _, s3_prefix = s3_bucket_path.strip("/").partition("/")
+        s3_bucket_prefix = os.path.join(s3_prefix, table_name)
         data_format = uri.query["data_format"]
         if data_format not in FORMAT_SQL_MAPPING:
             raise InvalidParamsError(f"Only formats {FORMAT_SQL_MAPPING.keys()} supported")
@@ -251,7 +224,7 @@ class AWSAthenaAdapter(Adapter):
                     raise
             if table_exists:
                 if if_exists == "fail":
-                    raise TableAlreadyExistsError(f"{database}{table_name} already exists")
+                    raise TableAlreadyExistsError(f"{database}.{table_name} already exists")
                 elif if_exists == "append":
                     pre_existing_columns = [col["Name"] for col in table_metadata["TableMetadata"]["Columns"]]
                     if not pre_existing_columns == columns:

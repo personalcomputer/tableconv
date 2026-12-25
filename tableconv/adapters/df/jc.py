@@ -1,12 +1,11 @@
 import logging
 import shlex
 import subprocess
-import urllib
+import urllib.parse
 
 import pandas as pd
 
 from tableconv.adapters.df.base import Adapter, register_adapter
-from tableconv.in_memory_query import query_in_memory
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +59,4 @@ class JC(Adapter):
         data = jc.parse(parser_name, cmd_output)
         df = pd.DataFrame.from_records(data)
 
-        if query:
-            df = query_in_memory([("data", df)], query)
-
-        return df
+        return JC._query_in_memory(df, query)

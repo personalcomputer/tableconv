@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from tableconv.adapters.df.base import Adapter, register_adapter
+from tableconv.adapters.df.if_exists import resolve_if_exists
 from tableconv.exceptions import (
     AppendSchemeConflictError,
     InvalidParamsError,
@@ -146,11 +147,6 @@ class RDBMSAdapter(Adapter):
 
         if query:
             try:
-                # PD_VERSION = [int(i) for i in pd.__version__.split(".")]
-                # if PD_VERSION[0] >= 2 and PD_VERSION[1] >= 2 and PD_VERSION[2] >= 2:
-                #     with engine.connect() as conn:
-                #         return pd.read_sql(sql=query, con=conn.connection)
-                # else:
                 return pd.read_sql(sql=query, con=engine)
             except sqlalchemy.exc.ProgrammingError as exc:
                 raise InvalidQueryError(*exc.args) from exc
@@ -184,16 +180,7 @@ class RDBMSAdapter(Adapter):
                 "Please pass table name, in format <engine>://<host>:<post>/<db>/<table> or "
                 "<engine>://<host>:<post>/<db>?table=<table>"
             )
-        if "if_exists" in parsed_uri.query:
-            if_exists = parsed_uri.query["if_exists"]
-            if if_exists == "error":
-                if_exists = "fail"
-        elif "append" in parsed_uri.query and parsed_uri.query["append"].lower() != "false":
-            if_exists = "append"
-        elif "overwrite" in parsed_uri.query and parsed_uri.query["overwrite"].lower() != "false":
-            if_exists = "replace"
-        else:
-            if_exists = "fail"
+        if_exists = resolve_if_exists(parsed_uri.query)
         df, dtype = _prepare_nested_columns(df, engine.dialect.name)
         try:
             df.to_sql(table, engine, index=False, if_exists=if_exists, dtype=dtype or None)

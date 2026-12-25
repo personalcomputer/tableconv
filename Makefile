@@ -111,7 +111,7 @@ release: ## Build and release to PyPI
 	git pull origin master
 	# Rerun tests
 	$(MAKE) lint
-	$(MAKE) test
+	$(MAKE) test_py
 	# Bump version
 	rev_version
 	# Build & Release to PyPI

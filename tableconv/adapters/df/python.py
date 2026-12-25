@@ -6,6 +6,7 @@ import pandas as pd
 from tableconv.adapters.df.base import Adapter, register_adapter
 from tableconv.adapters.df.file_adapter_mixin import FileAdapterMixin
 from tableconv.exceptions import SourceParseError
+from tableconv.parameter_parsing_utils import strtobool
 
 
 @register_adapter(["py", "python"])
@@ -13,7 +14,7 @@ class PythonAdapter(FileAdapterMixin, Adapter):
 
     @staticmethod
     def load_text_data(scheme, data, params):
-        if params.get("preserve_nesting", False):
+        if strtobool(params.get("preserve_nesting", "false")):
             raise NotImplementedError()
 
         raw_array = ast.literal_eval(data)
@@ -39,10 +40,8 @@ class PythonAdapter(FileAdapterMixin, Adapter):
         black_opts = {}
         if "line_length" in params:
             black_opts["line_length"] = int(params["line_length"])
-        if "target_versions" in params:
-            black_opts["target_versions"] = bool(params["target_versions"])
         if "string_normalization" in params:
-            black_opts["string_normalization"] = bool(params["string_normalization"])
+            black_opts["string_normalization"] = strtobool(params["string_normalization"])
         if "magic_trailing_comma" in params:
-            black_opts["magic_trailing_comma"] = bool(params["magic_trailing_comma"])
+            black_opts["magic_trailing_comma"] = strtobool(params["magic_trailing_comma"])
         return black.format_str(output_py, mode=black.Mode(**black_opts))

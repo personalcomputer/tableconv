@@ -1,10 +1,9 @@
 """Worker daemon entry point.
 
 Launched by the supervisor (``tableconv_daemon/main.py``) via ``python -m
-tableconv_daemon.worker`` -- NOT via the ``!!you-are-a-worker-daemon!!`` argv sentinel
-(TODO #4). The supervisor passes the worker one end of a ``socket.socketpair()`` as a
+tableconv_daemon.worker``. The supervisor passes the worker one end of a ``socket.socketpair()`` as a
 file descriptor via the ``TABLECONV_DAEMON_CONTROL_FD`` environment variable; this is the
-dedicated control channel (TODO #2b). Request/exit-code/abort frames flow over it.
+dedicated control channel. Request/exit-code frames flow over it.
 
 Output capture
 --------------
@@ -12,19 +11,16 @@ The worker's STDOUT/STDERR are connected to pipes created by the supervisor (via
 ``subprocess.Popen(stdout=..., stderr=...)``). The supervisor reads those pipes and frames
 the bytes as ``out``/``err`` JSON Lines frames for the client.
 
-This deliberately diverges from ARCHITECTURE_DAEMON_REFACTOR.md §3.4, which proposed
-replacing ``sys.stdout``/``sys.stderr`` with in-worker ``FramedStream`` objects that write
-``out``/``err`` frames to the control socket. That approach is **not sufficient on its
-own**: several tableconv adapters open ``/dev/fd/1`` (and ``/dev/fd/2``) *directly* -- e.g.
-``avro.py``, ``json.py`` (msgpack/bson), ``pandas_io.py``, ``yaml.py`` -- which bypasses
-the Python ``sys.stdout`` object entirely and writes to the process's real fd 1. (The
-doc's §3.4 "verified absences" scan looked for ``os.write(1, ...)`` etc. but missed
-``open("/dev/fd/1", "wb")``.) Capturing fd 1/fd 2 with pipes catches *both* ``sys.stdout``
-writes and direct ``/dev/fd/1`` writes, which is why the old PTY design worked for binary
-output formats. Pipes preserve that without a PTY.
+Replacing ``sys.stdout``/``sys.stderr`` with in-worker objects would **not be
+sufficient**: several tableconv adapters open ``/dev/fd/1`` (and ``/dev/fd/2``) *directly*
+-- e.g. ``avro.py``, ``json.py`` (msgpack/bson), ``pandas_io.py``, ``yaml.py`` -- which
+bypasses the Python ``sys.stdout`` object entirely and writes to the process's real fd 1.
+Capturing fd 1/fd 2 with pipes catches *both* ``sys.stdout`` writes and direct
+``/dev/fd/1`` writes, which is why the old PTY design worked for binary output formats.
+Pipes preserve that without a PTY.
 
 What we DO still override on ``sys.stdout``/``sys.stderr``/``sys.stdin`` is ``isatty()``
-(see §3.6/§3.7): rich's ``is_terminal`` check is a Python-level ``file.isatty()`` call, so
+: rich's ``is_terminal`` check is a Python-level ``file.isatty()`` call, so
 returning the client's tty status makes rich colorize/box-draw exactly as it would
 in-process -- no PTY, no ioctl required (verified: no ncurses in tableconv).
 """
@@ -125,7 +121,7 @@ def run_worker_daemon() -> None:
             # Supervisor closed the control socket; exit cleanly.
             break
         if req.get("t") != "req":
-            # e.g. an `abort` frame received between requests; ignore and keep serving.
+            # Unknown frame type; ignore and keep serving.
             continue
 
         try:

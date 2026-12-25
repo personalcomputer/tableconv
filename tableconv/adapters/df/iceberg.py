@@ -2,33 +2,64 @@ import logging
 import os
 
 from tableconv.adapters.df.base import Adapter, register_adapter
-from tableconv.exceptions import InvalidParamsError
-from tableconv.uri import parse_uri
+from tableconv.adapters.df.if_exists import resolve_if_exists
+from tableconv.exceptions import InvalidLocationReferenceError, InvalidParamsError, TableAlreadyExistsError
+from tableconv.uri import URI, parse_uri
 
 logger = logging.getLogger(__name__)
 
 
 @register_adapter(["iceberg"])
 class IcebergAdapter(Adapter):
+    """
+    URL syntax, the same for reading and writing:
+        iceberg://<warehouse path>?catalog_uri=<sqlalchemy url>&table=<name>[&namespace=default]
+    Reading also supports skipping the catalog: iceberg://<table directory or .metadata.json file>
+    """
+
     @staticmethod
     def get_example_url(scheme):
-        return f"{scheme}:///tmp/warehouse?catalog_uri=sqlite:////tmp/warehouse/pyiceberg_catalog.db"
+        return f"{scheme}:///tmp/warehouse?catalog_uri=sqlite:////tmp/warehouse/catalog.db&table=example"
 
     @staticmethod
-    def load_catalog(parsed_uri):
+    def _get_path(parsed_uri: URI) -> str:
+        path = (parsed_uri.authority or "") + parsed_uri.path
+        if not path:
+            raise InvalidLocationReferenceError("Please specify a path in the iceberg URL")
+        return os.path.abspath(os.path.expanduser(path))
+
+    @staticmethod
+    def _get_catalog_and_table_id(parsed_uri: URI):
         from pyiceberg.catalog import load_catalog
 
-        if "catalog_uri" not in parsed_uri.query:
-            raise InvalidParamsError("?catalog_uri parameter is required")
-        catalog_uri = parsed_uri.query["catalog_uri"]
+        table_name = parsed_uri.query.get("table", parsed_uri.query.get("table_name"))
+        if "catalog_uri" not in parsed_uri.query or not table_name:
+            raise InvalidParamsError("?catalog_uri and ?table parameters are required")
         namespace = parsed_uri.query.get("namespace", "default")
-        warehouse_path = parsed_uri.authority or parsed_uri.path
-        return load_catalog(
+        catalog = load_catalog(
             namespace,
             type="sql",
-            uri=catalog_uri,
-            warehouse=f"file://{warehouse_path}",
+            uri=parsed_uri.query["catalog_uri"],
+            warehouse=f"file://{IcebergAdapter._get_path(parsed_uri)}",
         )
+        return catalog, (namespace, table_name)
+
+    @staticmethod
+    def _load_static_table(path: str):
+        from pyiceberg.table import StaticTable
+
+        if not path.endswith(".metadata.json"):
+            metadata_folder = os.path.join(path, "metadata")
+            if not os.path.isdir(metadata_folder):
+                raise InvalidLocationReferenceError(
+                    f"{path} is not a table directory or .metadata.json file. To load a table from a catalog, pass "
+                    "?catalog_uri and ?table"
+                )
+            path = os.path.join(
+                metadata_folder, max(i for i in os.listdir(metadata_folder) if i.endswith(".metadata.json"))
+            )
+            logger.info(f"Loading table metainfo from {path}")
+        return StaticTable.from_metadata(path)
 
     @staticmethod
     def load(uri, query):
@@ -38,61 +69,33 @@ class IcebergAdapter(Adapter):
                 "Use -F instead to load into memory and query with duckdb."
             )
         parsed_uri = parse_uri(uri)
+        if "catalog_uri" not in parsed_uri.query:
+            return IcebergAdapter._load_static_table(IcebergAdapter._get_path(parsed_uri)).scan().to_pandas()
 
-        if "catalog_uri" in parsed_uri.query:
-            catalog = IcebergAdapter.load_catalog(parsed_uri)
-            table = catalog.load_table(parsed_uri.authority)
-        else:
-            from pyiceberg.table import StaticTable
+        from pyiceberg.exceptions import NoSuchTableError
 
-            path = os.path.join(parsed_uri.authority, parsed_uri.path.lstrip("/"))
-            if path.endswith(".metadata.json"):
-                table = StaticTable.from_metadata(path)
-            elif os.path.isdir(os.path.join(path, "metadata")):
-                metadata_folder = os.path.join(path, "metadata")
-                metadata_path = os.path.join(
-                    metadata_folder, max(i for i in os.listdir(metadata_folder) if i.endswith(".metadata.json"))
-                )
-                logger.info(f"Loading table metainfo from {metadata_path}")
-                table = StaticTable.from_metadata(metadata_path)
-            else:
-                raise InvalidParamsError(
-                    f"{path} is invalid. Either use a catalog_uri, or pass a direct table .metadata.json file"
-                )
-
+        catalog, table_id = IcebergAdapter._get_catalog_and_table_id(parsed_uri)
+        try:
+            table = catalog.load_table(table_id)
+        except NoSuchTableError as exc:
+            raise InvalidLocationReferenceError(str(exc)) from exc
         return table.scan().to_pandas()
 
     @staticmethod
     def dump(df, uri):
         parsed_uri = parse_uri(uri)
-        table_name = parsed_uri.query.get("table_name", parsed_uri.query.get("table", None))
-        if not table_name:
-            raise InvalidParamsError("?table_name parameter is required")
-        if_exists = parsed_uri.query.get("if_exists", "error")
-        if if_exists not in ("append", "replace", "error"):
-            raise InvalidParamsError("?if_exists parameter must be one of: append, replace, error")
-        namespace = parsed_uri.query.get("namespace", "default")
-        catalog = IcebergAdapter.load_catalog(parsed_uri)
-        if namespace not in (i[0] for i in catalog.list_namespaces()):
-            catalog.create_namespace(namespace)
+        if_exists = resolve_if_exists(parsed_uri.query)
+        catalog, table_id = IcebergAdapter._get_catalog_and_table_id(parsed_uri)
 
         import pyarrow
 
-        df = pyarrow.Table.from_pandas(df)
-
-        exists = table_name in (i[0] for i in catalog.list_tables(namespace))
-        if exists:
-            table = catalog.load_table(f"{namespace}.{table_name}")
-            if if_exists == "error":
-                raise InvalidParamsError(f"table {table_name} already exists")
-            elif if_exists == "append":
-                table.append(df)
-            elif if_exists == "replace":
-                table.overwrite(df)
+        data = pyarrow.Table.from_pandas(df, preserve_index=False)
+        catalog.create_namespace_if_not_exists(table_id[0])
+        if not catalog.table_exists(table_id):
+            catalog.create_table(table_id, schema=data.schema).append(data)
+        elif if_exists == "append":
+            catalog.load_table(table_id).append(data)
+        elif if_exists == "replace":
+            catalog.load_table(table_id).overwrite(data)
         else:
-
-            table = catalog.create_table(
-                f"{namespace}.{table_name}",
-                schema=df.schema,
-            )
-            table.append(df)
+            raise TableAlreadyExistsError(f"Table {'.'.join(table_id)} already exists")

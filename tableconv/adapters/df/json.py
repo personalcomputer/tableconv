@@ -1,12 +1,11 @@
 import json
-import os
 from typing import Any
 
 import pandas as pd
 
 from tableconv.adapters.df.base import Adapter, register_adapter
 from tableconv.adapters.df.file_adapter_mixin import FileAdapterMixin
-from tableconv.exceptions import InvalidParamsError, SourceParseError, TableAlreadyExistsError
+from tableconv.exceptions import InvalidParamsError, SourceParseError
 
 
 def raw_array_to_df(raw_array, source_label, params, format_label="JSON"):
@@ -37,21 +36,6 @@ def raw_array_to_df(raw_array, source_label, params, format_label="JSON"):
     return pd.json_normalize(raw_array, sep=nesting_sep)
 
 
-def resolve_if_exists(params):
-    if "if_exists" in params:
-        if_exists = params["if_exists"]
-        if if_exists == "error":
-            if_exists = "fail"
-        assert if_exists in {"fail", "append", "replace"}
-    elif "append" in params and params["append"].lower() != "false":
-        if_exists = "append"
-    elif "overwrite" in params and params["overwrite"].lower() != "false":
-        if_exists = "replace"
-    else:
-        if_exists = "fail"
-    return if_exists
-
-
 def resolve_indent(params):
     if "indent" in params:
         return int(params["indent"])
@@ -64,6 +48,7 @@ def resolve_orient(params):
 
 @register_adapter(["json", "jsonl", "jsonlines", "ldjson", "ndjson"])
 class JSONAdapter(FileAdapterMixin, Adapter):
+    supports_append = True
 
     @staticmethod
     def load_file(scheme, path, params):
@@ -84,6 +69,8 @@ class JSONAdapter(FileAdapterMixin, Adapter):
         elif scheme == "jsonl":
             raw_array = []
             for line_number, line in enumerate(raw_json.splitlines()):
+                if not line.strip():
+                    continue
                 try:
                     raw_array.append(json.loads(line))
                 except json.JSONDecodeError as exc:
@@ -100,7 +87,7 @@ class JSONAdapter(FileAdapterMixin, Adapter):
         if scheme in ("jsonlines", "ldjson", "ndjson"):
             scheme = "jsonl"
 
-        if_exists = resolve_if_exists(params)
+        append = params.pop("if_exists", None) == "append"
         indent = resolve_indent(params)
         unnest = params.get("unnest", "false").lower() == "true"
         orient = resolve_orient(params)
@@ -119,45 +106,35 @@ class JSONAdapter(FileAdapterMixin, Adapter):
             if scheme != "json":
                 raise NotImplementedError("?unnest is not supported with jsonl")
 
-        exists = os.path.exists(path) and path != "/dev/fd/1"
-        if exists and if_exists == "fail":
-            raise TableAlreadyExistsError(f"{path} already exists")
-        assert not exists or if_exists in {"append", "replace"}
         if unnest:
             records = unnest_df(df, nesting_sep=params.get("nesting_sep", "."))
-            with open(path, "r+") as buf:
-                if exists and if_exists == "append":
-                    buf.seek(0)
+            if append:
+                with open(path) as buf:
                     records = json.load(buf) + records
-                buf.truncate(0)
+            with open(path, "w") as buf:
                 json.dump(records, buf, default=json_encoder_default, indent=indent)
                 buf.write("\n")
-        else:
-            if orient in ["split", "index", "columns"]:
-                # Index required. Use first column as index.
-                df.set_index(df.columns[0], inplace=True)
+            return
 
-            if exists and if_exists == "append":
+        if orient in ["split", "index", "columns"]:
+            # Index required. Use first column as index.
+            df.set_index(df.columns[0], inplace=True)
+
+        if append and scheme == "json":
+            # Serialize via pandas so that dates/NaNs are encoded the same way as in non-append mode.
+            records = json.loads(df.to_json(date_format="iso", orient=orient))
+            with open(path) as buf:
+                records = json.load(buf) + records
+            with open(path, "w") as buf:
+                json.dump(records, buf, indent=indent)
+                buf.write("\n")
+        else:
+            # `df.to_json` never emits a trailing newline (for `json`; `jsonl`/`lines=True` self-terminates with
+            # `\n`), so own the handle and append one inline.
+            with open(path, "a" if append else "w", newline="") as buf:
+                df.to_json(buf, lines=(scheme == "jsonl"), date_format="iso", indent=indent, orient=orient)
                 if scheme == "json":
-                    records = df.to_dict(orient=orient)
-                    with open(path, "r+") as buf:
-                        if exists and if_exists == "append":
-                            buf.seek(0)
-                            records = json.load(buf) + records
-                        buf.truncate(0)
-                        buf.seek(0)
-                        json.dump(records, buf, default=json_encoder_default, indent=indent)
-                        buf.write("\n")
-                else:
-                    with open(path, "a") as buf:
-                        df.to_json(buf, lines=(scheme == "jsonl"), date_format="iso", indent=indent, orient=orient)
-            else:
-                # `df.to_json` never emits a trailing newline (for `json`; `jsonl`/`lines=True` self-terminates with
-                # `\n`), so own the handle and append one inline.
-                with open(path, "w", newline="") as buf:
-                    df.to_json(buf, lines=(scheme == "jsonl"), date_format="iso", indent=indent, orient=orient)
-                    if scheme == "json":
-                        buf.write("\n")
+                    buf.write("\n")
 
 
 def json_encoder_default(obj):
@@ -175,7 +152,7 @@ def unnest_df(df, nesting_sep) -> list[dict]:
     for column in columns:
         if nesting_sep in column:
             subkeys = column.split(nesting_sep)
-            subkeys_materialized = {".".join(subkeys[: x + 1]) for x in range(len(subkeys[:-1]))}
+            subkeys_materialized = {nesting_sep.join(subkeys[: x + 1]) for x in range(len(subkeys[:-1]))}
             if subkeys_materialized.intersection(columns):
                 conflict_col = list(subkeys_materialized.intersection(columns))[0]
                 raise ValueError(f'Unnesting key conflict: column "{column}" conflicts with column "{conflict_col}"')
@@ -199,6 +176,13 @@ def unnest_df(df, nesting_sep) -> list[dict]:
     return new_records
 
 
+def read_bytes(path) -> bytes:
+    if hasattr(path, "read"):
+        return getattr(path, "buffer", path).read()  # sys.stdin is a text stream, binary formats need its buffer
+    with open(path, "rb") as buf:
+        return buf.read()
+
+
 @register_adapter(["msgpack"])
 class MsgpackAdapter(FileAdapterMixin, Adapter):
     """Msgpack shares the JSON data model; load delegates to raw_array_to_df() for validation/normalization.
@@ -210,10 +194,7 @@ class MsgpackAdapter(FileAdapterMixin, Adapter):
     def load_file(scheme, path, params):
         import msgpack
 
-        if hasattr(path, "read"):
-            raw_bytes = path.read()
-        else:
-            raw_bytes = open(path, "rb").read()
+        raw_bytes = read_bytes(path)
         raw_array = msgpack.unpackb(raw_bytes)
         if not isinstance(raw_array, list):
             raise SourceParseError("Input must be a JSON array")
@@ -222,8 +203,6 @@ class MsgpackAdapter(FileAdapterMixin, Adapter):
     @staticmethod
     def dump_file(df, scheme, path, params):
         import msgpack
-
-        assert params.get("if_exists") in {None, "replace"}
 
         records = df.to_dict(orient=params.get("orient", "records"))
 
@@ -243,18 +222,13 @@ class BsonAdapter(FileAdapterMixin, Adapter):
     def load_file(scheme, path, params):
         import bson
 
-        if hasattr(path, "read"):
-            raw_bytes = path.read()
-        else:
-            raw_bytes = open(path, "rb").read()
+        raw_bytes = read_bytes(path)
         raw_array = bson.decode_all(raw_bytes)
         return raw_array_to_df(raw_array, scheme, params)
 
     @staticmethod
     def dump_file(df, scheme, path, params):
         import bson
-
-        assert params.get("if_exists") in {None, "replace"}
 
         records = df.to_dict(orient=params.get("orient", "records"))
         with open(path, "wb") as buf:

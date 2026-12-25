@@ -17,7 +17,3 @@ class XMLAdapter(FileAdapterMixin, Adapter):
             f"xml2json {path} | jq .records | {os.path.basename(sys.argv[0])} json:-"
             "\n```\n(might need `npm install -g xml2json`)"
         )
-
-    @staticmethod
-    def dump_file(df, scheme, path, params):
-        raise NotImplementedError("XML adapter is read-only")

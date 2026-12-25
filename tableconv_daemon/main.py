@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 # --------------------------------------------------------------------------- #
 class _Worker:
     """Owns the long-lived worker child process and its three supervisor-side fds:
-    the control socket (req/end/abort frames) and the stdout/stderr pipes (raw bytes
+    the control socket (req/end frames) and the stdout/stderr pipes (raw bytes
     that the supervisor frames as `out`/`err`)."""
 
     def __init__(self) -> None:
@@ -57,7 +57,7 @@ class _Worker:
         self._ctrl_eof = False
 
     def send(self, data: bytes) -> None:
-        """Send raw frame bytes (a complete req/abort line) to the worker control socket."""
+        """Send raw frame bytes (a complete req line) to the worker control socket."""
         self.sock.sendall(data)
 
     def read_ctrl_frames(self) -> list[dict]:
@@ -255,7 +255,7 @@ def handle_supervisor_daemon_request(worker: _Worker, client_conn: socket.socket
         elif worker_dead:
             # Worker crashed without sending `end`. Forward whatever it managed to write,
             # then synthesize an error + non-zero exit so the client fails loudly instead
-            # of hanging (TODO #2b: input-blocking bugs are now observable).
+            # of hanging.
             _drain_pipe_to_client(client_conn, worker.out_r, "out")
             _drain_pipe_to_client(client_conn, worker.err_r, "err")
             _send_frame(
@@ -293,7 +293,7 @@ def run_supervisor_daemon():
     sock.bind(SOCKET_ADDR)
     supervisor_pid = os.getpid()
     # Defer writing the PID file until after bind() so its existence is a valid readiness
-    # indicator for kill_daemon / connect-retry (TODO #5).
+    # indicator for kill_daemon / connect-retry.
     with open(PIDFILE_PATH, "w") as f:
         f.write(f"{supervisor_pid}\n")
     worker = None
@@ -327,7 +327,7 @@ def run_supervisor_daemon():
 def _connect_with_retry(timeout: float = 0.5):
     """Connect to the supervisor's Unix socket, retrying briefly to paper over the
     bind/listen readiness race right after --daemonize. Returns a connected socket or
-    None (TODO #5: replaces time.sleep(0.5))."""
+    None."""
     deadline = time.time() + timeout
     last_err: Exception | None = None
     sock = None
@@ -399,11 +399,11 @@ def client_process_request_by_daemon(argv, startup_timeout: float = 0.0):
     try:
         sock.sendall(protocol.encode_frame(req))
         reader = sock.makefile("rb")
-        code = 0
+        code = 1  # Stays nonzero if the connection closes before `end`
         while True:
             frame = protocol.read_frame(reader)
             if frame is None:
-                break  # Connection closed before `end`; treat as failure-ish.
+                break
             t = frame.get("t")
             if t == "out":
                 _write_bytes(sys.stdout, protocol.extract_payload(frame))
@@ -474,8 +474,7 @@ def set_up_logging():
     # Note: This config is duplicated within tableconv.main.set_up_logging. This config
     # applies to the daemon and daemon wrapper/client code; tableconv.main's applies to
     # real tableconv. tableconv_daemon is kept import-light so the daemon client path does
-    # not pay the pandas import cost. (TODO #3 is made unnecessary by this refactor; see
-    # ARCHITECTURE_DAEMON_REFACTOR.md §3.11.)
+    # not pay the pandas import cost.
     logging.config.dictConfig(
         {
             "version": 1,
@@ -514,8 +513,8 @@ def main_wrapper():
     daemon (accepts client connections on a Unix socket, relays to the worker), and the
     worker daemon (holds the warmed tableconv imports, runs ``tableconv.main.main_wrapper``
     per request). The supervisor and worker communicate over a dedicated control socket
-    (req/end/abort frames) plus captured stdout/stderr pipes; see
-    ``tableconv_daemon/worker.py`` and ``ARCHITECTURE_DAEMON_REFACTOR.md``.
+    (req/end frames) plus captured stdout/stderr pipes; see
+    ``tableconv_daemon/worker.py``.
     """
     set_up_logging()
 

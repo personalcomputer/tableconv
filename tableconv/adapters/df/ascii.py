@@ -40,7 +40,8 @@ def render_asciilite(ordered_fields, rows):
 
 def render_unicodebox(ordered_fields, rows):
     """Text table rendering inspired by ClickHouse."""
-    serialized_rows = _get_serialized_rows(rows)
+    ordered_fields = [str(field) for field in ordered_fields]
+    serialized_rows = _get_serialized_rows([{str(key): value for key, value in row.items()} for row in rows])
     max_lengths = _get_column_max_lengths(serialized_rows, ordered_fields)
 
     output_lines = []
@@ -119,7 +120,7 @@ class RichAdapter(FileAdapterMixin, Adapter):
 
         table = Table(**table_params)
         for field in df.columns:
-            table.add_column(field)
+            table.add_column(str(field))
         for row in df.values:
             table.add_row(*[str(value) for value in row])
 

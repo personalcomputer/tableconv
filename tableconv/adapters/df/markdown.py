@@ -184,9 +184,12 @@ class MarkdownAdapter(FileAdapterMixin, Adapter):
     def dump_text_data(df: pd.DataFrame, scheme: str, params: dict[str, Any]) -> str:
         from tabulate import tabulate
 
+        def escape(value):
+            return value.replace("|", "\\|") if isinstance(value, str) else value
+
         return tabulate(
-            df.values.tolist(),
-            list(df.columns),
+            [[escape(value) for value in row] for row in df.values.tolist()],
+            [escape(column) for column in df.columns],
             tablefmt="github",
             disable_numparse=True,
         )

@@ -10,9 +10,11 @@ import numpy as np
 import pandas as pd
 
 from tableconv.adapters.df.base import Adapter, InvalidConfigurationError, register_adapter
+from tableconv.adapters.df.if_exists import resolve_if_exists
 from tableconv.config_utils import get_config, get_config_filepath, set_config
 from tableconv.exceptions import (
     AppendSchemeConflictError,
+    EmptyDataError,
     InvalidLocationReferenceError,
     InvalidParamsError,
     TableAlreadyExistsError,
@@ -122,8 +124,8 @@ class GoogleSheetsAdapter(Adapter):
 
         store = Storage(get_config_filepath("gsheets_creds"))
         credentials = store.get()
-        sys.argv = [""]
         if not credentials or credentials.invalid:
+            sys.argv = [""]  # oauth2client's run_flow parses sys.argv
             SCOPES = [
                 "https://www.googleapis.com/auth/spreadsheets",
                 "https://www.googleapis.com/auth/drive",
@@ -133,7 +135,6 @@ class GoogleSheetsAdapter(Adapter):
                     "gsheets OAuth flow requires configured client secrets. "
                     "Please run `tableconv configure gsheets --help` for help."
                 )
-            print(get_config_filepath("gsheets_client_secrets"))
             flow = client.flow_from_clientsecrets(get_config_filepath("gsheets_client_secrets"), SCOPES)
             flow.user_agent = os.environ.get("TABLECONV_GSHEETS_OAUTH_USER_AGENT", "tableconv")
             credentials = tools.run_flow(flow, store)
@@ -186,7 +187,9 @@ class GoogleSheetsAdapter(Adapter):
             .execute()
         )
 
-        num_columns = max(*[len(r) for r in raw_data["values"]])
+        if not raw_data.get("values"):
+            raise EmptyDataError(f"Sheet {sheet_name} is empty")
+        num_columns = max(len(r) for r in raw_data["values"])
         header = list_ljust(raw_data["values"][0], num_columns)
         values = [list_ljust(row, num_columns) for row in raw_data["values"][1:]]
         df = pd.DataFrame(values, columns=header)
@@ -221,7 +224,7 @@ class GoogleSheetsAdapter(Adapter):
             output = cls.dump(df, encode_uri(table_uri_parsed))
             if parsed_uri.authority == ":new:":
                 # Parse new sheet id out of http gui uri (output is not a tableconv uri)  # hacky
-                parsed_uri.authority = os.path.split(parse_uri(output).path)[-1]
+                parsed_uri.authority = parse_uri(output).path.split("/")[-2]  # .../d/<id>/edit
         return output
 
     @staticmethod
@@ -287,7 +290,6 @@ class GoogleSheetsAdapter(Adapter):
         MAX_CELL_SIZE = 50000
         oversize_cells = []
 
-        df = df.replace({np.nan: None})
         # TODO: This is highly inefficient code. There should be a vectorized way to do these type conversions. It's
         # also an embarrassing parallelizable problem.
         for i, row in enumerate(serialized_array):
@@ -330,14 +332,16 @@ class GoogleSheetsAdapter(Adapter):
             else:
                 plural = "s"
             if len(oversize_cells) <= 5:
-                coord_strs = (f"{integer_to_spreadsheet_column_str(coord[0])}{coord[1]}" for coord in oversize_cells)
+                coord_strs = (
+                    f"{integer_to_spreadsheet_column_str(coord[1])}{coord[0] + 2}" for coord in oversize_cells
+                )
                 example_cells_str = " (" + (", ".join(coord_strs)) + ")"
             elif all(coord[1] == oversize_cells[0][1] for coord in oversize_cells):
                 # All oversize cells are from a single column
                 example_cells_str = f" (all in column {integer_to_spreadsheet_column_str(oversize_cells[0][1])})"
             else:
                 coord_strs = (
-                    f"{integer_to_spreadsheet_column_str(coord[0])}{coord[1]}" for coord in oversize_cells[:3]
+                    f"{integer_to_spreadsheet_column_str(coord[1])}{coord[0] + 2}" for coord in oversize_cells[:3]
                 )
                 example_cells_str = " (Ex: " + (", ".join(coord_strs)) + ", and more)"
 
@@ -356,20 +360,8 @@ class GoogleSheetsAdapter(Adapter):
             raise InvalidLocationReferenceError("Please specify spreadsheet id or :new: in gsheets uri")
         params = parsed_uri.query
 
-        if "if_exists" in params:
-            if_exists = params["if_exists"]
-            if if_exists not in ("append", "replace", "fail"):
-                raise InvalidParamsError("valid values for if_exists are append, replace, or fail (default)")
-        elif "append" in params and params["append"].lower() != "false":
-            if_exists = "append"
-        elif "overwrite" in params and params["overwrite"].lower() != "false":
-            if_exists = "replace"
-        else:
-            if_exists = "fail"
-        if parsed_uri.path.strip("/") is not None:
-            sheet_name = parsed_uri.path.strip("/")
-        else:
-            sheet_name = "Sheet1"
+        if_exists = resolve_if_exists(params)
+        sheet_name = parsed_uri.path.strip("/") or "Sheet1"
 
         googlesheets = GoogleSheetsAdapter._get_googleapiclient_client("sheets", "v4")
 
@@ -432,8 +424,8 @@ class GoogleSheetsAdapter(Adapter):
                     duplicate_column_names = len(set(existing_columns)) != len(existing_columns) or len(
                         set(df.columns)
                     ) != len(df.columns)
-                    if duplicate_column_names:
-                        AppendSchemeConflictError(
+                    if duplicate_column_names and list(existing_columns) != list(df.columns):
+                        raise AppendSchemeConflictError(
                             f"Cannot append to {sheet_name} - cannot calculate append operation when some column "
                             "names are duplicated."
                         )

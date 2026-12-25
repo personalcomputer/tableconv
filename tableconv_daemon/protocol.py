@@ -2,14 +2,11 @@
 
 One JSON object per line; the trailing ``b'\\n'`` is the frame boundary. JSON string
 escaping handles embedded newlines (and any other control bytes) in payload data, so
-framing stays unambiguous without base64-for-everything or sentinel bytes. See
-``ARCHITECTURE_DAEMON_REFACTOR.md`` §3.1.
+framing stays unambiguous without base64-for-everything or sentinel bytes.
 
 Frame types::
 
     req   {"t":"req","argv":[...],"cwd":"...","env":{...},"tty":{...}}   client -> worker
-    in    {"t":"in","d":"..."} | {"t":"in","b":"<base64>"}               client -> worker (stdin relay; optional)
-    abort {"t":"abort"}                                                  client/supervisor -> worker
     out   {"t":"out","d":"..."} | {"t":"out","b":"<base64>"}             worker -> client, stdout chunk
     err   {"t":"err","d":"..."} | {"t":"err","b":"<base64>"}             worker -> client, stderr chunk
     end   {"t":"end","code":<int>}                                       worker -> client, terminates a response
@@ -18,7 +15,7 @@ Frame types::
 rich colorized output -- ESC is U+001B and round-trips through JSON as ``\\u001b``).
 ``"b"`` carries a base64-encoded payload for the rare case where the bytes are not valid
 UTF-8 (e.g. binary output formats like parquet/msgpack/avro). Encoder and decoder live
-together in this single module (TODO #2a).
+together in this single module.
 """
 
 import base64
@@ -26,7 +23,7 @@ import json
 import os
 from typing import Any
 
-# Terminal-related environment keys forwarded from client -> worker (see §3.8). Defined
+# Terminal-related environment keys forwarded from client -> worker. Defined
 # here so the client (which builds the req frame) and the worker (which applies it) agree.
 TERMINAL_ENV_KEYS: tuple[str, ...] = ("COLUMNS", "TERM", "COLORTERM", "NO_COLOR", "FORCE_COLOR")
 
@@ -64,7 +61,7 @@ def read_frame(reader) -> dict[str, Any] | None:
 
 
 def make_payload_frame(type_: str, payload: bytes) -> dict[str, Any]:
-    """Build an out/err/in payload frame, auto-selecting 'd' (utf-8) or 'b' (base64)."""
+    """Build an out/err payload frame, auto-selecting 'd' (utf-8) or 'b' (base64)."""
     try:
         return {"t": type_, "d": payload.decode("utf-8")}
     except UnicodeDecodeError:

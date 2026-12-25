@@ -1,16 +1,17 @@
 import copy
 import logging
 import os
-import shutil
 import sys
 import tarfile
+import tempfile
 import zipfile
 from io import IOBase
 from typing import Any
 
 import pandas as pd
 
-from tableconv.exceptions import URLInaccessibleError
+from tableconv.adapters.df.if_exists import IF_EXISTS_PARAMS, resolve_if_exists
+from tableconv.exceptions import InvalidParamsError, TableAlreadyExistsError, URLInaccessibleError
 from tableconv.uri import encode_uri, parse_uri
 
 logger = logging.getLogger(__name__)
@@ -114,7 +115,17 @@ def _pack_tar_zstd(src_dir: str, out_path: str) -> None:
                     tf.add(abs_path, arcname)
 
 
+def _require_folder_path(path: str) -> None:
+    if os.path.splitext(path)[1]:
+        raise ValueError(
+            f"Unsupported format: {os.path.splitext(path)[1]}. Multitable file I/O only supports folders or common "
+            f"archive formats ({', '.join(_ARCHIVE_EXTS)})."
+        )
+
+
 class FileAdapterMixin:
+    # Set on adapters whose dump_file() can append to an existing file. They then receive params["if_exists"]="append".
+    supports_append = False
 
     @staticmethod
     def get_example_url(scheme):
@@ -140,6 +151,20 @@ class FileAdapterMixin:
         parsed_uri = parse_uri(uri)
         if parsed_uri.authority == "-" or parsed_uri.path == "-" or parsed_uri.path == "/dev/fd/1":
             parsed_uri.path = "/dev/fd/1"
+        parsed_uri.path = os.path.expanduser(parsed_uri.path)
+        params = parsed_uri.query
+        # Files are overwritten by default, following unix conventions.
+        if_exists = resolve_if_exists(params, default="replace")
+        for key in IF_EXISTS_PARAMS:
+            params.pop(key, None)
+        if parsed_uri.path != "/dev/fd/1" and os.path.exists(parsed_uri.path):
+            if if_exists == "fail":
+                raise TableAlreadyExistsError(f"{parsed_uri.path} already exists")
+            if if_exists == "append":
+                if not cls.supports_append:
+                    raise InvalidParamsError(f"Appending is not supported for {parsed_uri.scheme} files")
+                if os.path.getsize(parsed_uri.path) > 0:
+                    params["if_exists"] = "append"
         try:
             cls.dump_file(df, parsed_uri.scheme, parsed_uri.path, parsed_uri.query)
         except BrokenPipeError:
@@ -190,52 +215,55 @@ class FileAdapterMixin:
     def load_multitable(cls, uri):
         """Experimental feature. Undocumented. Low Quality."""
         parsed_uri = parse_uri(uri)
+        parsed_uri.path = os.path.expanduser(parsed_uri.path)
         ext = _archive_ext(parsed_uri.path)
-        if ext is not None:
-            archive_path = parsed_uri.path
-            parsed_uri.path = parsed_uri.path[: -len(ext)]
-            _extract_archive(archive_path, parsed_uri.path)
-        elif os.path.splitext(parsed_uri.path)[1]:
-            raise ValueError(
-                f"Unsupported format: {os.path.splitext(parsed_uri.path)[1]}. "
-                "Multitable file output only supports folders or common archive formats "
-                f"({', '.join(_ARCHIVE_EXTS)})."
-            )
-
-        for file in os.listdir(parsed_uri.path):
-            table_name = os.path.splitext(file)[0]
-            table_uri_parsed = copy.copy(parsed_uri)
-            table_uri_parsed.path = os.path.join(parsed_uri.path, file)
-            logger.info(f"Loading table {encode_uri(table_uri_parsed)}")
-            df = cls.load(encode_uri(table_uri_parsed), query=None)
-            yield table_name, df
+        if ext is None:
+            _require_folder_path(parsed_uri.path)
+        with tempfile.TemporaryDirectory(prefix="tableconv_multitable_") as temp_dir:
+            if ext is not None:
+                _extract_archive(parsed_uri.path, temp_dir)
+                parsed_uri.path = temp_dir
+            for file in os.listdir(parsed_uri.path):
+                table_name = os.path.splitext(file)[0]
+                table_uri_parsed = copy.copy(parsed_uri)
+                table_uri_parsed.path = os.path.join(parsed_uri.path, file)
+                logger.info(f"Loading table {encode_uri(table_uri_parsed)}")
+                yield table_name, cls.load(encode_uri(table_uri_parsed), query=None)
 
     @classmethod
     def dump_multitable(cls, df_multitable, uri):
         """Experimental feature. Undocumented. Low Quality."""
         parsed_uri = parse_uri(uri)
+        path = os.path.expanduser(parsed_uri.path)
+        ext = _archive_ext(path)
+        if ext is None:
+            _require_folder_path(path)
+            if os.path.exists(path):
+                raise TableAlreadyExistsError(f"{path} already exists")
+            os.makedirs(path)
+            try:
+                cls._dump_tables_to_folder(df_multitable, parsed_uri, path)
+            finally:
+                if not os.listdir(path):
+                    os.rmdir(path)
+            return
 
-        ext = _archive_ext(parsed_uri.path)
-        if ext is not None:
-            parsed_uri.path = parsed_uri.path[: -len(ext)]
-        elif os.path.splitext(parsed_uri.path)[1]:
-            raise ValueError(
-                f"Unsupported format: {os.path.splitext(parsed_uri.path)[1]}. "
-                "Multitable file output only supports folders or common archive formats "
-                f"({', '.join(_ARCHIVE_EXTS)})."
-            )
+        # An archive is a single file, so it follows the same if_exists rules as other files.
+        if_exists = resolve_if_exists(parsed_uri.query, default="replace")
+        for key in IF_EXISTS_PARAMS:
+            parsed_uri.query.pop(key, None)
+        if if_exists == "append":
+            raise InvalidParamsError("Appending is not supported for archives")
+        if if_exists == "fail" and os.path.exists(path):
+            raise TableAlreadyExistsError(f"{path} already exists")
+        with tempfile.TemporaryDirectory(prefix="tableconv_multitable_") as temp_dir:
+            cls._dump_tables_to_folder(df_multitable, parsed_uri, temp_dir)
+            _pack_archive(temp_dir, path, ext)
 
-        os.makedirs(parsed_uri.path, exist_ok=False)
-        try:
-            for table_name, df in df_multitable:
-                table_uri_parsed = copy.copy(parsed_uri)
-                table_uri_parsed.path = os.path.join(table_uri_parsed.path, f"{table_name}.{parsed_uri.scheme}")
-                logger.info(f"Dumping table {encode_uri(table_uri_parsed)}")
-                cls.dump(df, encode_uri(table_uri_parsed))
-
-            if ext is not None:
-                _pack_archive(parsed_uri.path, parsed_uri.path + ext, ext)
-        finally:
-            if ext is not None or not os.listdir(parsed_uri.path):
-                logger.debug(f"Removing temp directory {parsed_uri.path}")
-                shutil.rmtree(parsed_uri.path)
+    @classmethod
+    def _dump_tables_to_folder(cls, df_multitable, parsed_uri, folder: str) -> None:
+        for table_name, df in df_multitable:
+            table_uri_parsed = copy.copy(parsed_uri)
+            table_uri_parsed.path = os.path.join(folder, f"{table_name}.{parsed_uri.scheme}")
+            logger.info(f"Dumping table {encode_uri(table_uri_parsed)}")
+            cls.dump(df, encode_uri(table_uri_parsed))

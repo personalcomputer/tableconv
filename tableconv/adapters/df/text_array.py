@@ -10,6 +10,7 @@ import yaml
 from tableconv.adapters.df.base import Adapter, register_adapter
 from tableconv.adapters.df.file_adapter_mixin import FileAdapterMixin
 from tableconv.exceptions import IncapableDestinationError
+from tableconv.parameter_parsing_utils import strtobool
 from tableconv.uri import parse_uri
 
 DEFAULT_SEPARATOR = {"csa": ",", "list": "\n", "tsa": "\t", "mdlist": "\n", "unicodelist": "\n"}
@@ -29,7 +30,7 @@ class TextArrayAdapter(FileAdapterMixin, Adapter):
         if scheme in ("csa", "tsa", "list", "mdlist", "unicodelist"):
             prefix = params.get("prefix", params.get("bullet", DEFAULT_PREFIX[scheme]))
             separator = params.get("separator", params.get("sep", DEFAULT_SEPARATOR[scheme]))
-            strip_whitespace = params.get("strip_whitespace", True)
+            strip_whitespace = strtobool(params.get("strip_whitespace", "true"))
             if separator == "\\t":
                 separator = "\t"
             if separator == "\\n":
@@ -44,9 +45,7 @@ class TextArrayAdapter(FileAdapterMixin, Adapter):
             data_stream = io.StringIO(data)
             array = [(item,) for item in yaml.safe_load(data_stream)]
         elif scheme in ("csa", "tsa", "list", "mdlist", "unicodelist"):
-            if separator[-1] == "\n" and data[-1] == "\n":
-                data = data[:-1]
-            array = ((item,) for item in data.split(separator))
+            array = ((item,) for item in data.split(separator)) if data else iter(())
             if strip_whitespace:
                 array = ((item[0].strip(),) for item in array)
             if prefix:
@@ -66,7 +65,7 @@ class TextArrayAdapter(FileAdapterMixin, Adapter):
             raise IncapableDestinationError(
                 f"Table has multiple columns; unable to condense into an array for {scheme}"
             )
-        array = list(df[df.columns[0]].values)
+        array = df[df.columns[0]].tolist()
         serialized_array = [str(item) for item in array]
         if scheme == "jsonarray":
             return json.dumps(array)
@@ -100,10 +99,15 @@ class FilePerRowOutputAdapter(Adapter):
     def get_example_url(scheme):
         return f"{scheme}:///tmp/example (each file is considered a (filename,value) record)"
 
+    @staticmethod
+    def _get_dir_path(parsed_uri) -> str:
+        # In "file_per_row://dir/subdir" the URI authority is the first component of a relative path.
+        return os.path.expanduser((parsed_uri.authority or "") + parsed_uri.path)
+
     @classmethod
     def load(cls, uri: str, query: str | None) -> pd.DataFrame:
         parsed_uri = parse_uri(uri)
-        path = parsed_uri.path
+        path = cls._get_dir_path(parsed_uri)
         if not os.path.exists(path):
             raise ValueError(f"Unable to load {path}, path does not exist")
         filenames = os.listdir(path)
@@ -123,16 +127,25 @@ class FilePerRowOutputAdapter(Adapter):
         if set(df.columns) != set(["filename", "value"]):
             raise IncapableDestinationError('Table must have only two columns: "filename" and "value".')
 
-        path = parsed_uri.path
-        if parsed_uri.authority:
-            if path:
-                path = os.path.join(parsed_uri.authority, path)
-            else:
-                path = parsed_uri.authority
+        path = cls._get_dir_path(parsed_uri)
 
         if_exists = parsed_uri.query.get("if_exists", "fail")
         if if_exists not in ("fail", "replace", "append"):
             raise ValueError(f'if_exists must be "fail", "replace", or "append", got "{if_exists}"')
+
+        data = df.to_dict(orient="records")
+        for record in data:
+            filename = str(record["filename"])
+            match = re.search(r"[\0/]|^\.\.?$", filename)
+            if match:
+                raise IncapableDestinationError(
+                    "At least one filename contains forbidden characters, please slugify them using SQL. Example errant"
+                    f' filename: "{filename}". (Violating part: "{match.group(0)}")'
+                )
+            if filename == "":
+                raise IncapableDestinationError(
+                    "One or more of the specified filenames is empty, please provide non-empty filenames."
+                )
 
         if os.path.exists(path):
             if not os.path.isdir(path):
@@ -148,22 +161,8 @@ class FilePerRowOutputAdapter(Adapter):
                     os.remove(os.path.join(path, existing_file))
 
         os.makedirs(path, exist_ok=True)
-        data = df.to_dict(orient="records")
-        for record in data:
-            filename = str(record["filename"])
-            match = re.search(r"[\0/]|^\.\.?$", filename)
-            if match:
-                raise IncapableDestinationError(
-                    "At least one filename contains forbidden characters, please slugify them using SQL. Example errant"
-                    f' filename: "{filename}". (Violating part: "{match.group(0)}")'
-                )
-            if filename == "":
-                raise IncapableDestinationError(
-                    "One or more of the specified filenames is empty, please provide non-empty filenames."
-                )
-
         mode = "a" if if_exists == "append" else "w"
         for record in data:
             filename = str(record["filename"])
             with open(os.path.join(path, filename), mode) as f:
-                f.write(record["value"])
+                f.write(str(record["value"]))

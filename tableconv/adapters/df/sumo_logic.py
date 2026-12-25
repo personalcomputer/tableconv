@@ -9,8 +9,9 @@ import pandas as pd
 import yaml
 
 from tableconv.adapters.df.base import Adapter, register_adapter
-from tableconv.config_utils import get_config_filepath
+from tableconv.config_utils import get_config_filepath, set_config
 from tableconv.exceptions import InvalidParamsError
+from tableconv.parameter_parsing_utils import strtobool
 from tableconv.parse_time import parse_input_time
 from tableconv.uri import parse_uri
 
@@ -19,7 +20,8 @@ logger = logging.getLogger(__name__)
 SUMO_API_MAX_RESULTS_PER_API_CALL = 10000
 SUMO_API_TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
 SUMO_API_RESULTS_POLLING_INTERVAL = datetime.timedelta(seconds=5)
-CREDENTIALS_FILE_PATH = get_config_filepath("sumo_logic_creds.yaml")
+CREDENTIALS_FILE_NAME = "sumo_logic_creds.yaml"
+CREDENTIALS_FILE_PATH = get_config_filepath(CREDENTIALS_FILE_NAME)
 SUMOLOGIC_API_RATE_LIMIT_INTERVAL_S = datetime.timedelta(milliseconds=1000 / 4).total_seconds()
 
 
@@ -207,8 +209,7 @@ class SumoLogicAdapter(Adapter):
         if set(args.keys()) != set(SumoLogicAdapter.get_configuration_options_description().keys()):
             print("Please specify all required options. See --help.")
             sys.exit(1)
-        with open(CREDENTIALS_FILE_PATH, "w") as f:
-            f.write(yaml.dump(args))
+        set_config(CREDENTIALS_FILE_NAME, yaml.dump(args))
         logger.info(f'Wrote configuration to "{CREDENTIALS_FILE_PATH}"')
 
     @staticmethod
@@ -240,13 +241,16 @@ class SumoLogicAdapter(Adapter):
                 " in any format, or a relative time in seconds or HH:MM:SS format"
             )
 
+        if not query:
+            raise InvalidParamsError("Please pass a Sumo Logic search query (-q <query>)")
+
         from_time = parse_input_time(params["from"])
         if "to" in params:
             to_time = parse_input_time(params["to"])
         else:
             to_time = None
 
-        receipt_time = params.get("receipt_time", False)
+        receipt_time = bool(strtobool(params.get("receipt_time", "false")))
 
         SUMO_CREDS = yaml.safe_load(open(CREDENTIALS_FILE_PATH))
         sumo = SumoLogicClient(SUMO_CREDS["access_id"], SUMO_CREDS["access_key"])

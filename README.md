@@ -126,8 +126,10 @@ options:
                         Filter (i.e. transform) the input data using a SQL query operating on the
                         dataset in memory using DuckDB SQL.
   -o, --dest, --out, --output DEST_URL
-                        Specify the data destination URL. If this destination already exists, be
-                        aware that the default behavior is to overwrite.
+                        Specify the data destination URL. If it already exists, local files are
+                        overwritten, while everything else (database tables, including SQLite and
+                        DuckDB, online services, and folders) fails. Override with
+                        ?if_exists=replace|append|fail (not every format supports every option).
   -i, --interactive     Enter interactive REPL query mode.
   --open                Open resulting file/url in the operating system desktop environment. (not
                         supported for all destination types)
@@ -211,7 +213,6 @@ supported url schemes:
   example.python
   example.toml
   example.tsv
-  example.xls
   example.xlsb
   example.xlsm
   example.xlsx
@@ -220,7 +221,7 @@ supported url schemes:
   example.yml
   file_per_row:///tmp/example (each file is considered a (filename,value) record)
   gsheets://:new:
-  iceberg:///tmp/warehouse?catalog_uri=sqlite:////tmp/warehouse/pyiceberg_catalog.db
+  iceberg:///tmp/warehouse?catalog_uri=sqlite:////tmp/warehouse/catalog.db&table=example
   jc://ls -l example (source only)
   jiraformat:- (dest only)
   jsonarray:-

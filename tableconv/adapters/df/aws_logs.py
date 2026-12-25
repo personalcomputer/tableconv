@@ -62,7 +62,7 @@ class AWSLogsAdapter(Adapter):
                     time.sleep(POLL_INTERVAL.total_seconds())
         except Exception as exc:
             with contextlib.suppress(Exception):
-                client.stop_query(query_id)
+                client.stop_query(queryId=query_id)
             raise exc
 
         return pd.DataFrame.from_records(raw_array)

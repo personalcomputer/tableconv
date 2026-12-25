@@ -25,6 +25,7 @@ from tableconv.exceptions import (
     UnrecognizedFormatError,
 )
 from tableconv.in_memory_query import query_in_memory
+from tableconv.json_schema import get_json_schema
 from tableconv.uri import parse_uri
 
 logger = logging.getLogger(__name__)
@@ -35,8 +36,7 @@ def resolve_query_arg(query: str | None) -> str | None:
         return None
 
     if query.startswith("file://"):
-        # Note: python 3.9+ has str.removeprefix. Is there a backport/polyfill?
-        query = query[len("file://") :]
+        query = query.removeprefix("file://")
 
     potential_snippet_path = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "snippets", query
@@ -118,18 +118,7 @@ class IntermediateExchangeTable:
         """
         Warning: This is just experimental / exploratory. The current implementation is also buggy.
         """
-        # Consider instead using https://github.com/pandas-dev/pandas/blob/v1.3.2/pandas/io/json/_table_schema.py
-        from genson import SchemaBuilder
-
-        builder = SchemaBuilder()
-        builder.add_schema({"type": "object", "properties": {}})
-        for row in self.df.to_dict(orient="records"):
-            builder.add_object(row)
-        return builder.to_schema()
-
-    def transform_in_memory(self, sql):
-        # TODO refactor to use this
-        pass
+        return get_json_schema(self.df)
 
     def as_dict_records(self) -> list[dict[str, Any]]:
         """
@@ -228,7 +217,6 @@ def coerce_schema(df: pd.DataFrame, schema: dict[str, str], restrict_schema: boo
                 def coerce_datetime(item):
                     if item in (None, ""):
                         return None
-                    # breakpoint()
                     # THIS CODE DOES NOT WORK ANY MORE (!!) DOES REALLY BAD THINGS.
                     # DROPS TZ INFO.
                     # CONVERTS TO "LOCAL" TIMEZONE.
@@ -240,7 +228,7 @@ def coerce_schema(df: pd.DataFrame, schema: dict[str, str], restrict_schema: boo
                         return item.to_pydatetime()
                     raise TypeError(item)
 
-                df[col] = df.apply(lambda r, col=col: coerce_datetime(r[col]), axis=1)
+                df[col] = df[col].map(coerce_datetime)
             elif schema[col] == "str":
                 df[col] = df[col].astype("string")
             elif schema[col] == "int":
@@ -251,19 +239,15 @@ def coerce_schema(df: pd.DataFrame, schema: dict[str, str], restrict_schema: boo
                 """
                 # Remove trailing 0s after decimal point (int() errors on '1.0' input)
                 re_decimal = re.compile(r"\.0*\s*$")
-                df[col] = df.apply(
-                    lambda r, col=col: (
-                        int(re_decimal.sub("", str(r[col])))  # noqa: B023
-                        if (r[col] not in (None, "") and not pd.isna(r[col]))
-                        else None
-                    ),
-                    axis=1,
+                df[col] = df[col].map(
+                    lambda value, re_decimal=re_decimal: (
+                        int(re_decimal.sub("", str(value))) if value not in (None, "") and not pd.isna(value) else None
+                    )
                 )
                 # df[col] = pd.to_numeric(df[col], downcast='integer')
             elif schema[col] == "float":
-                df[col] = df.apply(
-                    lambda r, col=col: float(r[col]) if (r[col] not in (None, "") and not pd.isna(r[col])) else None,
-                    axis=1,
+                df[col] = df[col].map(
+                    lambda value: float(value) if value not in (None, "") and not pd.isna(value) else None
                 )
         except (ValueError, TypeError) as exc:
             raise SchemaCoercionError(
@@ -272,7 +256,7 @@ def coerce_schema(df: pd.DataFrame, schema: dict[str, str], restrict_schema: boo
 
     if restrict_schema:
         # Drop all other columns
-        df = df[schema.keys()]
+        df = df[list(schema)]
 
     return df
 
@@ -355,7 +339,7 @@ def load_url(
         native query language of whatever data format you are extracting data from (e.g. SQL for a SQL database), or
         for formats without a native query language (e.g. CSV), the DuckDB SQL syntax is normally supported. Refer to
         the :ref:Adapters documentation for details.
-    :param fiter_sql:
+    :param filter_sql:
         You can transform the data in-memory after loading it by passing in a ``filter_sql`` SELECT query.
         Transformations are powered by DuckDB and uses the DuckDB SQL syntax. Reference the table named ``data`` for
         the raw imported data.
@@ -446,6 +430,9 @@ def load_multitable_from_url(url: str) -> Iterator[tuple[str, pd.DataFrame]]:
 def dump_multitable_to_url(df_multi_table: Iterator[tuple[str, pd.DataFrame]], url: str) -> str:
     """Experimental feature. Undocumented. Low Quality."""
     scheme = parse_uri(url).scheme
-    write_adapter = write_adapters[scheme]
+    try:
+        write_adapter = write_adapters[scheme]
+    except KeyError:
+        raise UnrecognizedFormatError(f'Unsupported scheme "{scheme}".') from None
     logger.debug(f"Dumping data out via {write_adapter.__qualname__} to {url}")  # type: ignore[attr-defined]
     return write_adapter.dump_multitable(df_multi_table, url)

@@ -9,6 +9,12 @@ from tableconv.flattening import log_flattened_columns
 
 logger = logging.getLogger(__name__)
 
+# Convenience functions added to DuckDB's SQL dialect. The unprefixed names are aliases.
+SQL_MACROS = {
+    ("from_unix", "unix"): "TIMESTAMP '1970-01-01 00:00:00' + to_seconds(value)",
+    ("from_iso8601", "iso8601"): "CAST(value AS TIMESTAMP)",
+}
+
 
 def flatten_arrays_for_duckdb(df: pd.DataFrame) -> None:
     """
@@ -30,83 +36,78 @@ def flatten_arrays_for_duckdb(df: pd.DataFrame) -> None:
     log_flattened_columns(flattened, "in-memory query")
 
 
+def transpose_df(df: pd.DataFrame) -> pd.DataFrame:
+    """The first column becomes the header row, and the header row becomes the first column."""
+    transposed = df.transpose(copy=True).reset_index()
+    transposed.columns = transposed.iloc[0].values
+    return transposed.iloc[1:].reset_index(drop=True)
+
+
+def expand_transpose(dfs: list[tuple[str, pd.DataFrame]], query: str) -> str:
+    """
+    Replace each `transpose(<table>)` with a reference to a transposed copy of that table, which gets appended to `dfs`.
+    A query starting with `transpose(<table>)` selects everything from it.
+    """
+    tables = {name.lower(): df for name, df in dfs}
+    registered = set()
+
+    def replace(match: re.Match) -> str:
+        table = (match.group("table") or "").lower()
+        if table not in tables:  # A quoted string, or not one of our tables. Leave it as it is.
+            return match.group(0)
+        transposed_name = f"transposed_{table}_027eade341cf"  # (unique suffix to avoid name conflicts)
+        if table not in registered:
+            dfs.append((transposed_name, transpose_df(tables[table])))
+            registered.add(table)
+            logger.debug(f"Expanded `transpose({table})` macro")
+        prefix = "SELECT * FROM " if not match.string[: match.start()].strip() else ""
+        return f'{prefix}"{transposed_name}"'
+
+    quoted = r""""(?:[^"]|"")*"|'(?:[^']|'')*'"""
+    return re.sub(rf"{quoted}|\btranspose\s*\(\s*(?P<table>\w+)\s*\)", replace, query, flags=re.IGNORECASE)
+
+
 def pre_process(dfs, query) -> tuple:
     """
     Preprocess the SQL query, to allow us to extend the DuckDB query language. Supported extensions:
     - omitting `FROM data` clause
     - omitting `SELECT` verb
     - transpose()
-    - from_unix()
-    - from_iso8601()
 
     Warning: this function preprocesses both the query and the dfs, i.e. it actually mutates `dfs` too!
     Warning: this is very poorly implemented! Uses ultra-basic parsing to match parenthesis and find arguments.
     """
+    # Expand `transpose()` macro. (Not a DuckDB macro: the output column names depend on the data.)
+    query = expand_transpose(dfs, query)
+
     # infer missing `FROM data``
     if not re.search(r"\bFROM\b", query, re.IGNORECASE):
-        post_from_clauses = ["ORDER BY", "LIMIT", "GROUP BY", "HAVING", "WHERE"]
+        post_from_clauses = [r"ORDER\s+BY", "LIMIT", r"GROUP\s+BY", "HAVING", "WHERE"]
         insert_position = len(query)
         for clause in post_from_clauses:
-            pos = query.upper().find(clause)
-            if pos != -1 and pos < insert_position:
-                insert_position = pos
+            match = re.search(rf"\b{clause}\b", query, re.IGNORECASE)
+            if match and match.start() < insert_position:
+                insert_position = match.start()
         query = f"{query[:insert_position]} FROM data {query[insert_position:]}"
         logger.debug("Query was missing any FROM clause. Inferring `FROM data` clause..")
 
     # infer missing `SELECT`
     if not re.search(r"\bSELECT\b", query, re.IGNORECASE):
-        query = f"SELECT {query}"
-        if query.startswith("SELECT  FROM "):
-            query = query.replace("SELECT  FROM ", "SELECT * FROM ")
+        query, select_all = re.subn(r"^\s*FROM\b", "SELECT * FROM", query, flags=re.IGNORECASE)
+        if select_all:
             logger.debug("Query was missing any SELECT statement. Inferring `SELECT *` at start of query..")
         else:
+            query = f"SELECT {query}"
             logger.debug("Query was missing any SELECT statement. Inferring `SELECT` at start of query..")
-
-    # Expand `transpose()` macro
-    if "transpose(data)" in query:
-        ANTI_CONFLICT_STR = "027eade341cf"  # (rare/unique sentinel string to avoid name conflicts)
-        transposed_data_table_name = f"transposed_data_{ANTI_CONFLICT_STR}"
-        query = query.replace("transpose(data)", f'"{transposed_data_table_name}"')
-        for table_name, df in dfs:
-            if table_name == "data":
-                data_df = df
-                break
-        transposed_data_df = data_df.transpose(copy=True).reset_index()
-        transposed_data_df.columns = transposed_data_df.iloc[0].values
-        transposed_data_df = transposed_data_df.iloc[1:].reset_index(drop=True)
-
-        dfs.append((transposed_data_table_name, transposed_data_df))
-        logger.debug("Expanded `transpose(data)` macro")
-
-    # Expand `from_unix()` macro
-    old_query = query
-    query = re.sub(
-        r"\b(?:from_)?unix\((.+?)\)", r"(TIMESTAMP '1970-01-01 00:00:00' + to_seconds(\1))", query, flags=re.IGNORECASE
-    )
-    if old_query != query:
-        logger.debug("Expanded `from_unix()` macro")
-
-    # Expand `from_iso8601()` macro
-    old_query = query
-    query = re.sub(r"\b(?:from_)?iso8601\((.+?)\)", r"CAST(\1 AS TIMESTAMP)", query, flags=re.IGNORECASE)
-    if old_query != query:
-        logger.debug("Expanded `from_iso8601()` macro")
 
     return dfs, query
 
 
-def query_in_memory(dfs: list[tuple[str, pd.DataFrame]], query: str) -> pd.DataFrame:
-    """Warning: Has a side effect of mutating the dfs"""
-    import duckdb  # inline import for performance
+def execute_user_query(duck_conn, query: str):
+    import duckdb
 
-    duck_conn = duckdb.connect(database=":memory:", read_only=False)
-    dfs, query = pre_process(dfs, query)
-    for table_name, df in dfs:
-        flatten_arrays_for_duckdb(df)
-        duck_conn.register(table_name, df)
-    logger.debug(f"Running query in duckdb: {query}")
     try:
-        duck_conn.execute(query)
+        return duck_conn.execute(query)
     except (RuntimeError, duckdb.ParserException, duckdb.CatalogException) as exc:
         raise InvalidQueryError(*exc.args) from exc
     except duckdb.BinderException as exc:
@@ -115,5 +116,21 @@ def query_in_memory(dfs: list[tuple[str, pd.DataFrame]], query: str) -> pd.DataF
         if "No function matches the given name" in exc.args[0]:
             raise InvalidQueryError(*exc.args) from exc
         raise
+
+
+def query_in_memory(dfs: list[tuple[str, pd.DataFrame]], query: str) -> pd.DataFrame:
+    """Warning: Has a side effect of mutating the dfs"""
+    import duckdb  # inline import for performance
+
+    duck_conn = duckdb.connect(database=":memory:", read_only=False)
+    for names, expression in SQL_MACROS.items():
+        for name in names:
+            duck_conn.execute(f"CREATE MACRO {name}(value) AS {expression}")
+    dfs, query = pre_process(dfs, query)
+    for table_name, df in dfs:
+        flatten_arrays_for_duckdb(df)
+        duck_conn.register(table_name, df)
+    logger.debug(f"Running query in duckdb: {query}")
+    execute_user_query(duck_conn, query)
     result_df = duck_conn.fetchdf()
     return result_df

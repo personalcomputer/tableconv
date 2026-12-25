@@ -2,7 +2,6 @@
 
 import ast
 import collections
-import csv
 import io
 import logging
 import os
@@ -12,6 +11,7 @@ import pandas as pd
 
 from tableconv.adapters.df.base import Adapter, register_adapter
 from tableconv.adapters.df.file_adapter_mixin import FileAdapterMixin
+from tableconv.exceptions import AppendSchemeConflictError
 from tableconv.parameter_parsing_utils import strtobool
 from tableconv.uri import parse_uri
 
@@ -26,9 +26,11 @@ class CSVAdapter(FileAdapterMixin, Adapter):
     encoding_errors=ignore, encoding_errors=replace, encoding_errors=backslashreplace
     """
 
+    supports_append = True
+
     @staticmethod
     def load_file(scheme, path, params):
-        params["skipinitialspace"] = params.get("skipinitialspace", True)
+        params["skipinitialspace"] = strtobool(params.get("skipinitialspace", "true"))
         params["sep"] = params.get("sep", "\t" if scheme == "tsv" else ",")
         if "skiprows" in params:
             params["skiprows"] = int(params["skiprows"])
@@ -49,26 +51,16 @@ class CSVAdapter(FileAdapterMixin, Adapter):
     def dump_file(df, scheme, path, params):
         params["index"] = params.get("index", False)
         params["sep"] = params.get("sep", "\t" if scheme == "tsv" else ",")
-        path_or_buf = path
-        if "if_exists" in params:
-            if_exists = params.pop("if_exists")
-            if os.path.exists(path):
-                if if_exists == "replace":
-                    path_or_buf = open(path, "w")
-                elif if_exists == "append":
-                    with open(path) as f:
-                        existing_columns = next(csv.reader(f, delimiter=params["sep"]))
-                    if list(existing_columns) != list(df.columns):
-                        raise ValueError(
-                            f"Cannot append to {path}, existing schema does not match. "
-                            + f"(existing: {list(existing_columns)}. new: {list(df.columns)}))"
-                        )
-                    params["header"] = False
-                    path_or_buf = open(path, "a")
-                else:
-                    assert if_exists == "fail"
-                    # (continue, df.to_csv will fail)
-        df.to_csv(path_or_buf, **params)
+        if params.pop("if_exists", None) == "append":
+            existing_columns = list(pd.read_csv(path, sep=params["sep"], nrows=0).columns)
+            if existing_columns != [str(column) for column in df.columns]:
+                raise AppendSchemeConflictError(
+                    f"Cannot append to {path}, existing schema does not match. "
+                    f"(existing: {existing_columns}. new: {list(df.columns)})"
+                )
+            params["header"] = False
+            params["mode"] = "a"
+        df.to_csv(path, **params)
 
 
 def normalize_pandas_multiindex(df, nesting_sep: str, truncate_redundant_hierarchy: bool) -> None:
@@ -146,7 +138,7 @@ class HTMLAdapter(FileAdapterMixin, Adapter):
         return df.to_html(**params)
 
 
-@register_adapter(["xls", "xlsx", "xlsm", "xlsb", "odf", "ods", "odt"])
+@register_adapter(["xlsx", "xlsm", "xlsb", "odf", "ods", "odt"])
 class ExcelAdapter(FileAdapterMixin, Adapter):
     @staticmethod
     def load_file(scheme, path, params):
@@ -196,13 +188,20 @@ class ParquetAdapter(FileAdapterMixin, Adapter):
 
 @register_adapter(["h5", "hdf5"])
 class HDF5Adapter(FileAdapterMixin, Adapter):
+    supports_append = True
+
     @staticmethod
     def load_file(scheme, path, params):
         return pd.read_hdf(path, **params)
 
     @staticmethod
     def dump_file(df, scheme, path, params):
-        params["format"] = params.get("format", "table")
+        if params.pop("if_exists", None) == "append":
+            params["mode"] = "a"
+            params["append"] = True
+        params.setdefault("mode", "w")
+        params.setdefault("key", "data")
+        params.setdefault("format", "table")
         df.to_hdf(path, **params)
 
 
@@ -212,6 +211,7 @@ class FWFAdapter(FileAdapterMixin, Adapter):
     def load_file(scheme, path, params):
         return pd.read_fwf(path, **params)
 
+    @staticmethod
     def dump_text_data(df, scheme, params):
         from tabulate import tabulate
 

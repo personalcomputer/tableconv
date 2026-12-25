@@ -202,5 +202,5 @@ def run_interactive_shell(
                 os_open(output)
         except EmptyDataError:
             print("(0 rows)", file=sys.stderr)
-        except InvalidQueryError as exc:
+        except (InvalidQueryError, InvalidURLError, DataError) as exc:
             print(str(exc).strip(), file=sys.stderr)

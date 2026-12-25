@@ -1,4 +1,5 @@
 import argparse
+import importlib.metadata
 import io
 import logging
 import logging.config
@@ -7,7 +8,6 @@ import subprocess
 import sys
 import textwrap
 
-from duckdb import __version__ as DUCKDB_VERSION_STR
 from pandas import __version__ as PD_VERSION_STR
 
 from tableconv.__version__ import __version__
@@ -86,7 +86,7 @@ def set_up_logging():
 
 class NoExitArgParser(argparse.ArgumentParser):
     """
-    Py <= 3.8 polyfill for `exit_on_error=False`
+    `exit_on_error=False` alone still exits on some errors (e.g. missing required args), so also override error()
     """
 
     def __init__(self, *args, **kwargs):
@@ -105,14 +105,16 @@ def abort_with_usage_error(error: str | Exception, usage=None):
     console = Console(file=sys.stderr)
 
     if usage:
-        console.print(f"usage: {usage % dict(prog=PROG)}", style="magenta", highlight=False)
+        console.print(
+            f"usage: {usage % dict(prog=PROG)}", style="magenta", highlight=False, markup=False, soft_wrap=True
+        )
     if isinstance(error, Exception):
         logger.debug(error, exc_info=True)
     if isinstance(error, str):
         error_msg = error
     else:
         error_msg = f"{str(error)}\n({error.__class__.__name__})"
-    console.print(f"error: {error_msg}", style="magenta", highlight=False)
+    console.print(f"error: {error_msg}", style="magenta", highlight=False, markup=False, soft_wrap=True)
     sys.exit(1)
 
 
@@ -232,8 +234,9 @@ def main(argv=None):
         "--output",
         dest="DEST_URL",
         type=str,
-        help="Specify the data destination URL. If this destination already exists, be aware that the default "
-        "behavior is to overwrite.",
+        help="Specify the data destination URL. If it already exists, local files are overwritten, while everything "
+        "else (database tables, including SQLite and DuckDB, online services, and folders) fails. Override with "
+        "?if_exists=replace|append|fail (not every format supports every option).",
     )
     parser.add_argument("-i", "--interactive", action="store_true", help="Enter interactive REPL query mode.")
     parser.add_argument(
@@ -254,6 +257,7 @@ def main(argv=None):
         action="store_true",
         help="Show debug details, including API calls and error sources.",
     )
+    DUCKDB_VERSION_STR = importlib.metadata.version("duckdb")
     version_str = f"{__version__} (Python {PY_VERSION_STR}, DuckDB {DUCKDB_VERSION_STR}, Pandas {PD_VERSION_STR})"
     daemon_pid = os.environ.get("TABLECONV_MY_DAEMON_SUPERVISOR_PID")
     if daemon_pid:
@@ -405,9 +409,9 @@ def main_wrapper(argv):
         return main(argv)
     except subprocess.CalledProcessError as exc:
         if exc.stdout and exc.stdout.strip():
-            print(exc.stdout.strip())
+            print(exc.stdout.strip(), file=sys.stderr)
         if exc.stderr and exc.stderr.strip():
-            print(exc.stderr.strip())
+            print(exc.stderr.strip(), file=sys.stderr)
         raise
 
 
