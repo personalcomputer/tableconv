@@ -9,6 +9,7 @@ from io import IOBase
 from typing import Any
 
 import pandas as pd
+from pandas.io.common import get_handle
 
 from tableconv.adapters.df.if_exists import IF_EXISTS_PARAMS, resolve_if_exists
 from tableconv.exceptions import InvalidParamsError, TableAlreadyExistsError, URLInaccessibleError
@@ -121,6 +122,19 @@ def _require_folder_path(path: str) -> None:
             f"Unsupported format: {os.path.splitext(path)[1]}. Multitable file I/O only supports folders or common "
             f"archive formats ({', '.join(_ARCHIVE_EXTS)})."
         )
+
+
+def needs_record_separator(path: str, compression: str | None = None) -> bool:
+    """Check the last uncompressed byte before appending CSV or JSON Lines records."""
+    with get_handle(path, "rb", compression=compression, is_text=False) as handles:
+        stream = handles.handle
+        if handles.compression["method"] is None:
+            stream.seek(max(0, os.path.getsize(path) - 1))
+        # Compressed streams may not support seeking. Read them once in bounded chunks.
+        last = b""
+        while chunk := stream.read(1024 * 1024):
+            last = chunk[-1:]
+        return last not in (b"", b"\r", b"\n")
 
 
 class FileAdapterMixin:
