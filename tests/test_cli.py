@@ -1,6 +1,7 @@
 import ast
 import copy
 import filecmp
+import gzip
 import http.server
 import json
 import logging
@@ -30,6 +31,29 @@ from tests.fixtures.example_raw import (
 def test_csv_to_tsv(invoke_cli):
     stdout = invoke_cli(["csv:-", "-o", "tsv:-"], stdin=EXAMPLE_CSV_RAW)
     assert stdout == EXAMPLE_TSV_RAW + "\n"
+
+
+@pytest.mark.parametrize("ending", [b"", b"\n", b"\r\n"])
+@pytest.mark.parametrize("scheme", ["csv", "tsv", "csv.gz", "jsonl"])
+def test_append_preserves_record_boundaries(invoke_cli, tmp_path, scheme, ending):
+    path = tmp_path / f"totals.{scheme}"
+    first = b'{"amount":12}' if scheme == "jsonl" else b"amount\n12"
+    original = first + ending
+    path.write_bytes(gzip.compress(original) if scheme == "csv.gz" else original)
+
+    invoke_cli(["csv:-", "-o", f"{scheme}:{path}?if_exists=append"], stdin="amount\n34\n")
+
+    data = gzip.decompress(path.read_bytes()) if scheme == "csv.gz" else path.read_bytes()
+    assert data.startswith(original)
+    expected = [first, b'{"amount":34}'] if scheme == "jsonl" else [b"amount", b"12", b"34"]
+    assert data.splitlines() == expected
+
+
+def test_append_schema_conflict_leaves_last_record_untouched(invoke_cli, tmp_path):
+    path = tmp_path / "totals.csv"
+    path.write_bytes(b"amount\n12")
+    invoke_cli(["csv:-", "-o", f"csv:{path}?append"], stdin="other\n34\n", assert_nonzero_exit_code=True)
+    assert path.read_bytes() == b"amount\n12"
 
 
 def test_tsv_to_csv(invoke_cli):

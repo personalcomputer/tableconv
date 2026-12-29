@@ -4,7 +4,7 @@ from typing import Any
 import pandas as pd
 
 from tableconv.adapters.df.base import Adapter, register_adapter
-from tableconv.adapters.df.file_adapter_mixin import FileAdapterMixin
+from tableconv.adapters.df.file_adapter_mixin import FileAdapterMixin, needs_record_separator
 from tableconv.exceptions import InvalidParamsError, SourceParseError
 
 
@@ -132,6 +132,8 @@ class JSONAdapter(FileAdapterMixin, Adapter):
             # `df.to_json` never emits a trailing newline (for `json`; `jsonl`/`lines=True` self-terminates with
             # `\n`), so own the handle and append one inline.
             with open(path, "a" if append else "w", newline="") as buf:
+                if append and len(df.index) and needs_record_separator(path):
+                    buf.write("\n")
                 df.to_json(buf, lines=(scheme == "jsonl"), date_format="iso", indent=indent, orient=orient)
                 if scheme == "json":
                     buf.write("\n")

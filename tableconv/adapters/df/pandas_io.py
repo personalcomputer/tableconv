@@ -8,9 +8,10 @@ import os
 import re
 
 import pandas as pd
+from pandas.io.common import get_handle
 
 from tableconv.adapters.df.base import Adapter, register_adapter
-from tableconv.adapters.df.file_adapter_mixin import FileAdapterMixin
+from tableconv.adapters.df.file_adapter_mixin import FileAdapterMixin, needs_record_separator
 from tableconv.exceptions import AppendSchemeConflictError
 from tableconv.parameter_parsing_utils import strtobool
 from tableconv.uri import parse_uri
@@ -58,9 +59,19 @@ class CSVAdapter(FileAdapterMixin, Adapter):
                     f"Cannot append to {path}, existing schema does not match. "
                     f"(existing: {existing_columns}. new: {list(df.columns)})"
                 )
-            params["header"] = False
-            params["mode"] = "a"
-        df.to_csv(path, **params)
+            if df.empty:
+                return
+            compression = params.pop("compression", "infer")
+            needs_separator = needs_record_separator(path, compression)
+            with get_handle(
+                path, "a", compression=compression, encoding=params.get("encoding"), errors=params.get("errors")
+            ) as handles:
+                if needs_separator:
+                    handles.handle.write(params.get("lineterminator") or os.linesep)
+                params["header"] = False
+                df.to_csv(handles.handle, **params)
+        else:
+            df.to_csv(path, **params)
 
 
 def normalize_pandas_multiindex(df, nesting_sep: str, truncate_redundant_hierarchy: bool) -> None:
